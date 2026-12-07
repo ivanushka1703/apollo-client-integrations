@@ -12,6 +12,7 @@ import { MockSubscriptionLink } from "@apollo/client/testing";
 import { gql, DocumentTransform, ApolloLink } from "@apollo/client";
 import { useSuspenseQuery } from "@apollo/client/react";
 import { visit, Kind, print, isDefinitionNode } from "graphql";
+import { filter, firstValueFrom, of } from "rxjs";
 import { serializeOptions } from "./transportedOptions.js";
 
 const {
@@ -368,6 +369,50 @@ describe(
         );
       }
     );
+  }
+);
+
+test(
+  "transports the result of a query that settled before rendering right after its start",
+  { skip: outsideOf("node") },
+  async () => {
+    const client = new ApolloClient({
+      cache: new InMemoryCache(),
+      link: new ApolloLink(() => of({ data: { me: "User" } })),
+    });
+
+    // A query awaited before rendering starts, e.g. in a router loader.
+    await firstValueFrom(
+      client
+        .watchQuery({
+          query: gql`
+            query {
+              me
+            }
+          `,
+        })
+        .pipe(filter((result) => !result.loading))
+    );
+
+    const events: string[] = [];
+    // A transport registers once rendering starts, and writes the values of
+    // the hooks that render the result after this.
+    client.watchQueryQueue!.register(({ event, observable }) => {
+      events.push(event.type);
+      observable.subscribe({
+        next: (event) => events.push(event.type),
+        complete: () => events.push("complete"),
+      });
+    });
+    events.push("hook values");
+
+    assert.deepStrictEqual(events, [
+      "started",
+      "next",
+      "completed",
+      "complete",
+      "hook values",
+    ]);
   }
 );
 

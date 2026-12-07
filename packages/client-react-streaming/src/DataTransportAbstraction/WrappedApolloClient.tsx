@@ -7,6 +7,7 @@ import {
   type InternalTypes,
 } from "@apollo/client";
 import { invariant } from "@apollo/client/utilities/invariant";
+import type { Subscriber } from "rxjs";
 import { createBackpressuredCallback } from "./backpressuredCallback.js";
 import type { InMemoryCache } from "./WrappedInMemoryCache.js";
 import { hookWrappers } from "./hooks.js";
@@ -277,26 +278,56 @@ class ApolloClientSSRImpl extends ApolloClientClientBaseImpl {
   ): ReadableStreamDefaultController<ReadableStreamLinkEvent> {
     const id = crypto.randomUUID() as TransportIdentifier;
 
-    const [controller, eventStream] = getInjectableEventStream();
-
-    const streamObservable = new Observable<
-      Exclude<QueryEvent, { type: "started" }>
-    >((subscriber) => {
-      function consume(
-        event: ReadableStreamReadResult<ReadableStreamLinkEvent>
-      ) {
-        const value = event.value;
-        if (value) {
-          subscriber.next({ ...value, id });
-        }
-        if (event.done) {
-          subscriber.complete();
-        } else {
-          reader.read().then(consume);
-        }
+    // Keep the events in memory rather than in a `ReadableStream`, and hand
+    // them to subscribers synchronously. Reading a stream back is
+    // asynchronous, so the result of a query that settled before the transport
+    // subscribed (e.g. one a router loader awaited) would be transported after
+    // the values of the hooks that rendered it, and the browser would show
+    // the query as loading for a moment after hydration.
+    type Event = Exclude<QueryEvent, { type: "started" }>;
+    const events: Event[] = [];
+    const subscribers = new Set<Subscriber<Event>>();
+    let isClosed = false;
+    const assertOpen = () => {
+      if (isClosed) {
+        throw new TypeError("The query event stream is closed");
       }
-      const reader = eventStream.getReader();
-      reader.read().then(consume);
+    };
+    const close = (finish: (subscriber: Subscriber<Event>) => void) => {
+      assertOpen();
+      isClosed = true;
+      for (const subscriber of subscribers) finish(subscriber);
+      subscribers.clear();
+    };
+
+    const controller: Pick<
+      ReadableStreamDefaultController<ReadableStreamLinkEvent>,
+      "enqueue" | "close" | "error"
+    > = {
+      enqueue(linkEvent) {
+        assertOpen();
+        const event = { ...linkEvent!, id };
+        events.push(event);
+        for (const subscriber of subscribers) subscriber.next(event);
+      },
+      close() {
+        close((subscriber) => subscriber.complete());
+      },
+      error(error) {
+        close((subscriber) => subscriber.error(error));
+      },
+    };
+
+    const streamObservable = new Observable<Event>((subscriber) => {
+      for (const event of events) subscriber.next(event);
+      if (isClosed) {
+        subscriber.complete();
+        return;
+      }
+      subscribers.add(subscriber);
+      return () => {
+        subscribers.delete(subscriber);
+      };
     });
 
     this.watchQueryQueue.push({
@@ -308,7 +339,8 @@ class ApolloClientSSRImpl extends ApolloClientClientBaseImpl {
       observable: streamObservable,
     });
 
-    return controller;
+    // `TeeToReadableStreamLink` only enqueues and closes.
+    return controller as ReadableStreamDefaultController<ReadableStreamLinkEvent>;
   }
 
   watchQuery<
