@@ -94,24 +94,27 @@ describe(
         )
       );
 
-      // The value has not arrived yet: the server HTML stays as it is.
-      assert.equal(committed, false);
-      assert.equal(document.body.innerHTML, html);
-
       const writer = writable.getWriter();
-      await act(async () => {
-        for (const event of events) await writer.write(event);
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      });
+      try {
+        // The value has not arrived yet: the server HTML stays as it is.
+        assert.equal(committed, false);
+        assert.equal(document.body.innerHTML, html);
 
-      // The stream is still open, so it is the value that ended the wait.
-      assert.equal(committed, true);
-      assert.deepEqual(recoverableErrors, []);
-      assert.equal(document.querySelector("p")?.textContent, "server");
-      await act(async () => {
-        await writer.close();
-      });
-      await act(async () => root.unmount());
+        await act(async () => {
+          for (const event of events) await writer.write(event);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+
+        // The stream is still open, so it is the value that ended the wait.
+        assert.equal(committed, true);
+        assert.deepEqual(recoverableErrors, []);
+        assert.equal(document.querySelector("p")?.textContent, "server");
+      } finally {
+        await act(async () => {
+          await writer.close();
+        });
+        await act(async () => root.unmount());
+      }
     });
 
     test("stops waiting once the document is parsed", async () => {
